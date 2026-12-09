@@ -1,0 +1,44 @@
+# ملفات تنصيب برنامج مدار فقط: فحص يمنع أي ملف آخر، ثم تجميع ملف التنصيب والتحقق من بصمته ونشره إصداراً.
+name: نشر ملف تنصيب مدار
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  guard:
+    name: فحص - ملفات التنصيب فقط
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: رفض أي ملف غير مسموح (لا كود في هذا المستودع)
+        run: |
+          BAD=$(git ls-files | grep -Ev '^(README\.md|\.github/workflows/release\.yml|v[0-9]+\.[0-9]+\.[0-9]+/(Madar-Setup-[0-9]+\.[0-9]+\.[0-9]+\.exe\.part[0-9]{2}|SHA256SUMS|latest\.yml))$' || true)
+          if [ -n "$BAD" ]; then echo "ملفات غير مسموحة في مستودع الإصدارات:"; echo "$BAD"; exit 1; fi
+          for d in v*/; do
+            v=${d%/}; v=${v#v}
+            ls "$d"Madar-Setup-$v.exe.part* >/dev/null 2>&1 || { echo "المجلد $d بلا أجزاء ملف التنصيب"; exit 1; }
+            test -f "$d"SHA256SUMS && test -f "$d"latest.yml || { echo "المجلد $d ناقص SHA256SUMS أو latest.yml"; exit 1; }
+            grep -q "^version: $v$" "$d"latest.yml || { echo "رقم الإصدار في latest.yml لا يطابق $d"; exit 1; }
+          done
+          echo "سليم: ملفات تنصيب فقط"
+  release:
+    name: تجميع والتحقق والنشر
+    needs: guard
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: نشر آخر إصدار
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          D=$(ls -d v*/ | sed 's#/##' | sort -V | tail -1); V=${D#v}
+          mkdir -p out
+          cat $D/Madar-Setup-$V.exe.part* > out/Madar-Setup-$V.exe
+          (cd out && sha256sum -c ../$D/SHA256SUMS) || { echo 'البصمة لا تطابق: لن يُنشر'; exit 1; }
+          python3 -c "import hashlib,base64,os,re,sys;f='out/Madar-Setup-$V.exe';s=base64.b64encode(hashlib.sha512(open(f,'rb').read()).digest()).decode();y=open('$D/latest.yml').read();sys.exit(0 if s in y and str(os.path.getsize(f)) in y else 'latest.yml لا يطابق الملف')"
+          cp out/Madar-Setup-$V.exe out/Madar-Setup.exe; cp $D/latest.yml out/latest.yml
+          gh release view $D --repo $GITHUB_REPOSITORY >/dev/null 2>&1 || gh release create $D --repo $GITHUB_REPOSITORY --target $GITHUB_SHA --latest --title "برنامج مدار لويندوز $V" --notes "ملف تنصيب برنامج مدار لويندوز 10 و11. غير موقّع: عند تحذير ويندوز اضغط «مزيد من المعلومات» ثم «تشغيل على أي حال». البصمة SHA-256: $(cut -d' ' -f1 $D/SHA256SUMS)"
+          gh release upload $D out/Madar-Setup-$V.exe out/Madar-Setup.exe out/latest.yml --clobber --repo $GITHUB_REPOSITORY
