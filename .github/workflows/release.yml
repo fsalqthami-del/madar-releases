@@ -23,9 +23,44 @@ jobs:
             grep -q "^version: $v$" "$d"latest.yml || { echo "رقم الإصدار في latest.yml لا يطابق $d"; exit 1; }
           done
           echo "سليم: ملفات تنصيب فقط"
+  wintest:
+    name: اختبار على ويندوز قبل النشر (تنصيب صامت + الاختبار الذاتي للبرنامج)
+    needs: guard
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: تجميع آخر إصدار والتحقق من بصمته
+        shell: pwsh
+        run: |
+          $D = (Get-ChildItem -Directory v* | Sort-Object { [version]($_.Name.Substring(1)) } | Select-Object -Last 1).Name; $V = $D.Substring(1)
+          New-Item -ItemType Directory -Force out | Out-Null
+          $o = [System.IO.File]::Create("$PWD\out\Madar-Setup.exe")
+          Get-ChildItem "$D\Madar-Setup-$V.exe.part*" | Sort-Object Name | ForEach-Object { $b=[System.IO.File]::ReadAllBytes($_.FullName); $o.Write($b,0,$b.Length) }; $o.Close()
+          $h = (Get-FileHash out\Madar-Setup.exe -Algorithm SHA256).Hash.ToLower(); $want = (Get-Content "$D\SHA256SUMS").Split(' ')[0]
+          if ($h -ne $want) { throw "البصمة لا تطابق: $h" }; "OK $V $h"
+      - name: تنصيب صامت
+        shell: pwsh
+        run: |
+          Start-Process out\Madar-Setup.exe -ArgumentList '/S' -Wait
+          if (!(Test-Path "$env:LOCALAPPDATA\Programs\madar-desktop\Madar.exe")) { throw 'لم يُنصَّب البرنامج' }
+      - name: الاختبار الذاتي (مدار الحقيقي، عدم السكون، التنبيه، جسر الطابعات)
+        shell: pwsh
+        run: |
+          $rep = Join-Path (Resolve-Path out) 'selftest.json'
+          $p = Start-Process "$env:LOCALAPPDATA\Programs\madar-desktop\Madar.exe" -ArgumentList "--selftest=$rep" -PassThru
+          if (!$p.WaitForExit(240000)) { $p.Kill(); throw 'انتهت مهلة الاختبار' }
+          Get-Content $rep
+          $r = Get-Content $rep | ConvertFrom-Json
+          if (-not $r.allPass) { throw 'فشل بعض الفحوص' }
+      - name: إلغاء التنصيب
+        if: always()
+        shell: pwsh
+        run: |
+          $u = "$env:LOCALAPPDATA\Programs\madar-desktop\Uninstall Madar.exe"
+          if (Test-Path $u) { Start-Process $u -ArgumentList '/S' -Wait }
   release:
     name: تجميع والتحقق والنشر
-    needs: guard
+    needs: [guard, wintest]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
